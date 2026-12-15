@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "korea-scholar-mcp"
+version = "0.1.0"
+description = "MCP server for Korean scholarly papers (KCI) and government policy research (PRISM), both from open data on data.go.kr"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "earthmaker" }]
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["mcp", "korea", "kci", "prism", "scholarly", "policy-research", "literature-search", "model-context-protocol"]
+classifiers = [
+  "Intended Audience :: Science/Research",
+  "Natural Language :: Korean",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "mcp>=1.25,<2",
+  "requests>=2.28",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+korea-scholar-mcp = "korea_scholar_mcp.server:main"
+
+[project.urls]
+Repository = "https://github.com/earthmaker/korea-scholar-mcp"
+
+[tool.pytest.ini_options]
+markers = [
+  "live: calls the real data.go.kr services (network and DATA_GO_KR_KEY needed)",
+]
+addopts = "-m 'not live'"
