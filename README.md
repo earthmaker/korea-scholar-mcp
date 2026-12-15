@@ -68,7 +68,7 @@ PRISM needs no download.
 | `search_kci` | Search the downloaded KCI years. All words must appear; `field` = any, title, author, journal, keyword or subject; `years` to restrict. Reports the total number of matches. |
 | `kci_snapshots` | Which publication years the service offers and which are downloaded. |
 | `kci_download` | Download one publication year into the cache (writes only there). |
-| `search_policy_research` | PRISM studies in a date range, filtered by words in the title, agency, contractor, researcher or programme. |
+| `search_policy_research` | PRISM studies in a date range, filtered by words in the title, agency, department, contractor, researcher or programme. |
 | `policy_research_detail` | One PRISM study: outline, contents, contractor, contract, report files, reuse licence. |
 | `source_status` | Are both services reachable with your key, and what is cached. |
 
@@ -85,7 +85,7 @@ There is also `korea-scholar-mcp status` on the command line.
   holds papers published in 2025. The server works in publication years and checks the downloaded rows
   rather than trusting the name.
 - **PRISM is filtered here, not by the service.** Its list operation takes only a date range and an
-  optional agency code. One year is about 2,500 to 3,200 studies (counted December 2026), three requests
+  optional agency code. One year is about 2,500 to 3,200 studies (counted December 2026), three or four requests
   at 1,000 per request. If `max_pages` cuts a wide range short, the result says so; widen it before
   reading a missing study as absent. Outlines are not searched by `search_policy_research`; open a
   study with `policy_research_detail` to read it.

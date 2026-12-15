@@ -267,15 +267,47 @@ def test_prism_search_filters_and_sends_key(monkeypatch):
     assert params["start_date"] == "20240101" and params["numOfRows"] == S.PRISM_ROWS
 
 
+def full_page(p, total, dup_ids=False):
+    n = min(1000, total - (p - 1) * 1000)
+    return [study(1 if dup_ids else (p - 1) * 1000 + i) for i in range(n)]
+
+
 def test_prism_cut_short_is_announced(monkeypatch):
-    calls = route(monkeypatch, lambda u, p: plist([study(p["pageNo"])], 3000, p["pageNo"]))
+    calls = route(monkeypatch, lambda u, p: plist(full_page(p["pageNo"], 3000), 3000, p["pageNo"]))
     out = S.search_policy_research("", "2023-01-01", "2024-12-31", max_pages=2)
     assert "Cut short: fetched 2 of 3 pages" in out and len(calls) == 2
 
 
 def test_prism_duplicates_dropped(monkeypatch):
-    route(monkeypatch, lambda u, p: plist([study(1)], 1001, p["pageNo"]))
-    assert "1 duplicate record" in S.search_policy_research("", "2024-01-01", "2024-12-31")
+    route(monkeypatch, lambda u, p: plist(full_page(p["pageNo"], 1001, dup_ids=True), 1001, p["pageNo"]))
+    assert "1000 duplicate record" in S.search_policy_research("", "2024-01-01", "2024-12-31")
+
+
+def test_prism_short_page_is_no_verdict(monkeypatch):
+    # the service capped the page size at 100: the other 2,900 records must not read as "no match"
+    route(monkeypatch, lambda u, p: plist([study(i) for i in range(100)], 3000, p["pageNo"]))
+    with pytest.raises(S.NoVerdict):
+        S.search_policy_research("x", "2024-01-01", "2024-12-31")
+
+
+def test_prism_missing_ids_are_not_collapsed(monkeypatch):
+    rows = [study(0)] + [dict(study(i), research_id="") for i in range(1, 4)]
+    route(monkeypatch, lambda u, p: plist(rows, 4))
+    out = S.search_policy_research("", "2024-01-01", "2024-12-31")
+    assert out.startswith("4 matching") and "duplicate" not in out
+
+
+def test_prism_renamed_fields_are_no_verdict(monkeypatch):
+    route(monkeypatch, lambda u, p: plist([{"researchId": "x", "researchName": "y"}], 1))
+    with pytest.raises(S.NoVerdict):
+        S.search_policy_research("y", "2024-01-01", "2024-12-31")
+
+
+@pytest.mark.parametrize("given,sent", [("2024-1-15", "20240115"), ("2024.01.05", "20240105"), ("20241231", "20241231")])
+def test_prism_dates_are_read_as_written(monkeypatch, given, sent):
+    calls = route(monkeypatch, lambda u, p: plist([], 0))
+    S.search_policy_research("", given, "2024-12-31")
+    assert calls[0][1]["start_date"] == sent
 
 
 def test_prism_empty_middle_page(monkeypatch):
@@ -366,3 +398,90 @@ def test_tools_registered():
     assert set(S.mcp._tool_manager._tools) == {
         "kci_snapshots", "kci_download", "search_kci", "search_policy_research",
         "policy_research_detail", "source_status"}
+
+
+def test_download_zero_total_is_no_verdict(monkeypatch):
+    route(monkeypatch, kci_handler([[]], 0))
+    with pytest.raises(S.NoVerdict):
+        S.download_snapshot(2025, per_page=2)
+    assert S.kci_local_snapshots() == []
+
+
+def test_download_rows_without_year_keep_name_year(monkeypatch):
+    rows = [paper(1, year=None), paper(2, year=None)]
+    route(monkeypatch, kci_handler([rows], 2))
+    meta = S.download_snapshot(2025, per_page=2)
+    assert meta["pub_year"] == 2025 and [m["pub_year"] for m in S.kci_local_snapshots()] == [2025]
+
+
+def test_years_only_separators(cached):
+    assert "years must be" in S.search_kci("x", years=",")
+
+
+def test_nul_is_stripped_and_cache_errors_are_no_verdict(monkeypatch):
+    route(monkeypatch, kci_handler([[paper(1, title="A\x00B 초파리")]], 1))
+    S.download_snapshot(2025, per_page=10)
+    assert S.search_kci("초파리").startswith("1 matching")
+    path = S.kci_local_snapshots()[0]["path"]
+    with open(path, "ab") as fh:
+        fh.write(b"\xff\xfe broken\n")
+    with pytest.raises(S.NoVerdict):
+        S.search_kci("초파리")
+
+
+def test_same_year_snapshots_counted_once(cached):
+    m = S.kci_local_snapshots()[0]
+    for ext in (".tsv", ".json"):
+        src = m["path"][:-4] + ext
+        dst = src.replace("06580a14", "06580a15")
+        data = open(src, encoding="utf-8").read()
+        if ext == ".json":
+            j = json.loads(data); j["id"] = j["id"].replace("06580a14", "06580a15"); j["reference_date"] = "2026-01-01"
+            data = json.dumps(j)
+        open(dst, "w", encoding="utf-8").write(data)
+    assert len(S.kci_local_snapshots()) == 1
+    assert S.search_kci("초파리 장").startswith("1 matching")
+
+
+def test_snapshots_listing_offline_and_mismatch(monkeypatch):
+    route(monkeypatch, kci_handler([[paper(1, year=2024), paper(2, year=2024)]], 2))
+    S.download_snapshot(2025, per_page=2)
+    out = S.kci_snapshots()
+    assert "  2024: snapshot of 2026-09-15 (downloaded" in out and "expected publication year 2025" in out
+    S._spec_memo.clear()
+    route(monkeypatch, lambda u, p: requests.ConnectionError("down"))
+    out = S.kci_snapshots()
+    assert "service not reachable" in out and "no longer listed" not in out and "oldest year" not in out
+
+
+def test_detail_cut_and_single_file_dict(monkeypatch):
+    d = json.loads(json.dumps(DETAIL))
+    d["research"]["research_outline"] = "가" * 2000
+    d["reportInfo"]["url"] = {"file_type": "연구보고서", "file_name": "one.pdf", "file_url": "https://f/one.pdf"}
+    route(monkeypatch, lambda u, p: Resp(d))
+    out = S.policy_research_detail("6300000-202500002")
+    assert "[cut; 2,000 characters in full]" in out and "one.pdf" in out
+
+
+def test_redact_json_escaped_slash_and_oserror(monkeypatch):
+    assert "SECRET" not in S._redact('{"msg": "SECRETKEY123+\\/="}')
+    route(monkeypatch, lambda u, p: OSError("bad CA bundle"))
+    with pytest.raises(S.NoVerdict):
+        S.search_policy_research("", "2024-01-01", "2024-01-31")
+
+
+def test_cache_dir_expands_home(monkeypatch):
+    monkeypatch.setenv("KOREA_SCHOLAR_CACHE_DIR", "~/kci-cache")
+    assert S.cache_dir() == os.path.join(os.path.expanduser("~"), "kci-cache")
+    monkeypatch.setenv("KOREA_SCHOLAR_CACHE_DIR", "  ")
+    monkeypatch.setenv("XDG_CACHE_HOME", "")
+    monkeypatch.setenv("LOCALAPPDATA", "")
+    assert S.cache_dir() == os.path.join(os.path.expanduser("~"), ".cache", "korea-scholar-mcp")
+
+
+def test_cli_status_runs(monkeypatch, capsys):
+    route(monkeypatch, lambda u, p: Resp(SPEC) if u.startswith(S.KCI_SPEC.split("?")[0])
+          else kci_page([paper(1)], 5) if u.startswith(S.KCI_BASE) else plist([study(1)], 2491))
+    S.main(["status"])
+    out = capsys.readouterr().out
+    assert "KCI service: reachable, 5 papers in 2025" in out and "PRISM service: reachable, 2,491" in out

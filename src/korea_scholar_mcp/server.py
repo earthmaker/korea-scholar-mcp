@@ -76,6 +76,10 @@ PRISM_FILTER_FIELDS = ("research_name", "organ_name", "research_organName", "res
                        "biz_name", "charge_person_department")
 
 
+class UnknownYear(ValueError):
+    """No KCI snapshot covers the requested publication year."""
+
+
 class NoVerdict(RuntimeError):
     """A service could not be asked, or its answer could not be trusted. This is not an empty result."""
 
@@ -113,7 +117,7 @@ def _redact(text) -> str:
     for v in {raw, _key()}:
         if not v:
             continue
-        forms.add(v)
+        forms |= {v, v.replace("/", "\\/")}  # JSON may escape the slash
         for q in (quote(v, safe=""), quote(v, safe="/"), quote_plus(v), quote(quote(v, safe=""), safe="")):
             forms |= {q, _lower_escapes(q)}
     text = str(text)
@@ -139,7 +143,7 @@ def _get(url: str, *, params: Optional[dict] = None, headers: Optional[dict] = N
     try:
         r = requests.get(url, params=params, headers=h, timeout=timeout)
         r.content  # noqa: B018 - force decoding here (a gzip header over a plain body fails now)
-    except requests.RequestException as e:
+    except (requests.RequestException, OSError) as e:
         failure = f"{type(e).__name__}: {e}"
     if failure:  # raised outside the except block so the original exception (with the URL and
         raise _no_verdict(service, failure)  # its key) is not attached as __context__
@@ -180,12 +184,12 @@ def _terms(query: str) -> list[str]:
 # ---------------------------------------------------------------- KCI snapshots
 
 def cache_dir() -> str:
-    d = os.environ.get("KOREA_SCHOLAR_CACHE_DIR")
+    env = lambda k: (os.environ.get(k) or "").strip()  # noqa: E731
+    d = env("KOREA_SCHOLAR_CACHE_DIR")
     if not d:
-        base = (os.environ.get("XDG_CACHE_HOME") or os.environ.get("LOCALAPPDATA")
-                or os.path.join(os.path.expanduser("~"), ".cache"))
+        base = env("XDG_CACHE_HOME") or env("LOCALAPPDATA") or os.path.join("~", ".cache")
         d = os.path.join(base, "korea-scholar-mcp")
-    return os.path.abspath(d)
+    return os.path.abspath(os.path.expanduser(d))  # clients pass env values unexpanded
 
 
 _SNAPSHOT_RE = re.compile(r"^/15083283/v1/(uddi:[0-9a-f-]{36})$")
@@ -212,8 +216,9 @@ def kci_remote_snapshots(refresh: bool = False) -> list[dict]:
     rows = []
     for path, ops in paths.items():
         m = _SNAPSHOT_RE.match(path)
-        summary = ((ops or {}).get("get") or {}).get("summary", "") if isinstance(ops, dict) else ""
-        d = _SNAPSHOT_DATE_RE.search(summary or "")
+        get = ops.get("get") if isinstance(ops, dict) else None
+        summary = get.get("summary") if isinstance(get, dict) else None
+        d = _SNAPSHOT_DATE_RE.search(summary) if isinstance(summary, str) else None
         if not m or not d:
             continue
         try:
@@ -249,11 +254,18 @@ def kci_local_snapshots() -> list[dict]:
                 meta = json.load(fh)
         except (OSError, ValueError):
             continue
-        tsv, _ = _paths(str(meta.get("id", "")))
-        if os.path.exists(tsv) and isinstance(meta.get("pub_year"), int):
+        if not isinstance(meta, dict) or not isinstance(meta.get("id"), str):
+            continue
+        if not all(isinstance(meta.get(k), int) and not isinstance(meta.get(k), bool) for k in ("pub_year", "rows")):
+            continue
+        tsv, _ = _paths(meta["id"])
+        if os.path.exists(tsv):
             out.append({**meta, "path": tsv})
-    out.sort(key=lambda m: (m["pub_year"], m.get("reference_date", "")), reverse=True)
-    return out
+    out.sort(key=lambda m: (m["pub_year"], str(m.get("reference_date", ""))), reverse=True)
+    newest: dict = {}
+    for m in out:  # a newer snapshot of the same year replaces the older one (no double counting)
+        newest.setdefault(m["pub_year"], m)
+    return list(newest.values())
 
 
 def _kci_page(snapshot_id: str, page: int, per_page: int) -> tuple[list[dict], int]:
@@ -282,7 +294,7 @@ def _kci_page(snapshot_id: str, page: int, per_page: int) -> tuple[list[dict], i
 
 
 def _cell(v) -> str:
-    return "" if v is None else re.sub(r"[\t\r\n]+", " ", str(v))
+    return "" if v is None else re.sub(r"[\t\r\n\x00]+", " ", str(v))
 
 
 def download_snapshot(year: int, *, per_page: int = KCI_PER_PAGE, progress=None) -> dict:
@@ -291,13 +303,15 @@ def download_snapshot(year: int, *, per_page: int = KCI_PER_PAGE, progress=None)
     snaps = [s for s in kci_remote_snapshots() if s["pub_year"] == year]
     if not snaps:
         have = sorted({s["pub_year"] for s in kci_remote_snapshots()})
-        raise ValueError(f"No KCI snapshot covers publication year {year}. Available: {have}.")
+        raise UnknownYear(f"No KCI snapshot covers publication year {year}. Available: {have}.")
     snap = snaps[0]
     tsv, meta_path = _paths(snap["id"])
     os.makedirs(os.path.dirname(tsv), exist_ok=True)
     first, total = _kci_page(snap["id"], 1, per_page)
+    if total == 0:
+        raise _no_verdict("KCI", f"the snapshot for {year} reports 0 papers; nothing was cached")
     pages = -(-total // per_page)
-    tmp = tsv + ".part"
+    tmp = f"{tsv}.{os.getpid()}.part"  # per process, so two downloads of one year cannot interleave
     n, years = 0, {}
     t0 = time.monotonic()
     try:
@@ -322,30 +336,52 @@ def download_snapshot(year: int, *, per_page: int = KCI_PER_PAGE, progress=None)
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
-    os.replace(tmp, tsv)
-    top_year, top_n = max(years.items(), key=lambda kv: kv[1])
+    known = {y: c for y, c in years.items() if y is not None}
+    top_year, top_n = max(known.items(), key=lambda kv: kv[1]) if known else (None, 0)
     meta = {"id": snap["id"], "reference_date": snap["reference_date"], "pub_year": snap["pub_year"],
             "rows": n, "year_counts": {str(k): v for k, v in sorted(years.items(), key=lambda kv: str(kv[0]))},
             "downloaded_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
             "columns": KCI_COLS}
-    if top_year != snap["pub_year"]:
+    if top_year is not None and top_year != snap["pub_year"]:
         meta["pub_year"] = top_year  # trust the rows over the naming rule
         meta["note"] = (f"expected publication year {snap['pub_year']} from the snapshot name; "
                         f"the rows are mostly {top_year} ({top_n:,} of {n:,})")
-    with open(meta_path, "w", encoding="utf-8") as fh:
-        json.dump(meta, fh, ensure_ascii=False, indent=1)
+    meta_tmp = f"{meta_path}.{os.getpid()}.part"
+    failure = ""
+    try:
+        with open(meta_tmp, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, ensure_ascii=False, indent=1)
+        if os.path.exists(meta_path):
+            os.remove(meta_path)  # without metadata the old cache is ignored, never mixed with new rows
+        os.replace(tmp, tsv)
+        os.replace(meta_tmp, meta_path)
+    except OSError as e:
+        failure = f"could not move the finished download into place ({type(e).__name__}: {e}); "
+        failure += "the cache for this year is not usable until it is downloaded again"
+    finally:
+        for f in (tmp, meta_tmp):
+            if os.path.exists(f):
+                os.remove(f)
+    if failure:
+        raise _no_verdict("the local KCI cache", failure)
     return {**meta, "path": tsv}
 
 
 def _iter_cache(path: str) -> Iterable[dict]:
-    with open(path, encoding="utf-8", newline="") as fh:
-        reader = csv.reader(fh, delimiter="\t")
-        header = next(reader, None)
-        if header != KCI_COLS:
-            raise _no_verdict("the local KCI cache",
-                              f"{path} has a different column layout; download that year again")
-        for vals in reader:
-            yield dict(zip(KCI_COLS, vals))
+    failure = ""
+    try:
+        with open(path, encoding="utf-8", newline="") as fh:
+            reader = csv.reader(fh, delimiter="\t")
+            header = next(reader, None)
+            if header != KCI_COLS:
+                failure = f"{path} has a different column layout; download that year again"
+            else:
+                for vals in reader:
+                    yield dict(zip(KCI_COLS, vals))
+    except (OSError, UnicodeDecodeError, csv.Error) as e:
+        failure = f"{path} could not be read ({type(e).__name__}: {e}); download that year again"
+    if failure:
+        raise _no_verdict("the local KCI cache", failure)
 
 
 def _fmt_paper(i: int, r: dict) -> str:
@@ -380,21 +416,27 @@ def kci_snapshots() -> str:
     Download with kci_download(year) or, outside the chat, `korea-scholar-mcp download <year>`."""
     lines = [f"Local cache: {cache_dir()}"]
     local = {m["id"]: m for m in kci_local_snapshots()}
+    remote_ok = True
     try:
         remote = kci_remote_snapshots()
     except NoVerdict as e:
-        remote = []
-        lines.append(f"Could not list the service's snapshots: {e}")
+        remote, remote_ok = [], False
+        lines.append(f"Could not list the service's snapshots, so only the local cache is shown: {e}")
+
+    def state(m: dict) -> str:
+        return f"downloaded {str(m.get('downloaded_at') or '?')[:10]}, {m['rows']:,} papers"
     for s in remote:
         m = local.get(s["id"])
-        state = (f"downloaded {m.get('downloaded_at', '?')[:10]}, {m.get('rows', 0):,} papers"
-                 if m else "not downloaded")
-        lines.append(f"  {s['pub_year']}: snapshot of {s['reference_date']} ({state})")
+        year = m["pub_year"] if m else s["pub_year"]
+        extra = f"; {m['note']}" if m and m.get("note") else ""
+        lines.append(f"  {year}: snapshot of {s['reference_date']} ({state(m) if m else 'not downloaded'}{extra})")
     for m in local.values():
         if not any(s["id"] == m["id"] for s in remote):
-            lines.append(f"  {m['pub_year']}: snapshot of {m.get('reference_date', '?')} "
-                         f"(downloaded, no longer listed by the service)")
-    lines.append("Papers published before the oldest year listed are not in this dataset. " + KCI_SOURCE)
+            where = "no longer listed by the service" if remote_ok else "service not reachable"
+            lines.append(f"  {m['pub_year']}: snapshot of {m.get('reference_date', '?')} ({state(m)}; {where})")
+    if remote_ok:
+        lines.append("Papers published before the oldest year listed are not in this dataset.")
+    lines.append(KCI_SOURCE)
     return "\n".join(lines)
 
 
@@ -406,7 +448,7 @@ def kci_download(year: int) -> str:
     If the client times out, run `korea-scholar-mcp download <year>` in a terminal instead."""
     try:
         meta = download_snapshot(int(year))
-    except ValueError as e:
+    except UnknownYear as e:
         return str(e)
     note = f"\nNote: {meta['note']}" if meta.get("note") else ""
     return (f"Downloaded publication year {meta['pub_year']} (snapshot of {meta['reference_date']}): "
@@ -444,6 +486,8 @@ def search_kci(query: str, field: str = "any", years: str = "", limit: int = 20)
         try:
             wanted = {int(y) for y in re.split(r"[,\s]+", years.strip()) if y}
         except ValueError:
+            wanted = set()
+        if not wanted:
             return "years must be publication years separated by commas, e.g. 2024,2025."
     chosen = [m for m in local if wanted is None or m["pub_year"] in wanted]
     missing = sorted((wanted or set()) - {m["pub_year"] for m in chosen})
@@ -490,9 +534,11 @@ def _prism(op: str, params: dict) -> dict:
     hdr = env.get("cmmMsgHeader") if isinstance(env, dict) else None
     if isinstance(hdr, dict):  # the data.go.kr gateway's error envelope
         err = _one_line(hdr.get("errMsg"))
-        hint = {"SERVICE_KEY_IS_NOT_REGISTERED_ERROR": " Request dataset 15080254 on data.go.kr (approved automatically).",
-                "NO_OPENAPI_SERVICE_ERROR": " The service address changed; this package needs an update.",
-                }.get(err, "")
+        said = f"{err} {_one_line(hdr.get('returnAuthMsg'))}"
+        hint = next((h for tok, h in (
+            ("SERVICE_KEY_IS_NOT_REGISTERED", " Request dataset 15080254 on data.go.kr (approved automatically)."),
+            ("NO_OPENAPI_SERVICE", " The service address changed; this package needs an update."),
+        ) if tok in said), "")
         raise _no_verdict("PRISM", f"HTTP {r.status_code} {err} (reason {_one_line(hdr.get('returnReasonCode'))}, "
                           f"{_clip(_one_line(hdr.get('returnAuthMsg')), 120)}).{hint}")
     # The two operations spell success differently: NORMAL_SERVICE (list), NORMAL SERVICE (detail).
@@ -504,11 +550,18 @@ def _prism(op: str, params: dict) -> dict:
 
 
 def _yyyymmdd(name: str, v: str) -> tuple[Optional[str], str]:
-    s = re.sub(r"[-./\s]", "", v or "")
+    """Separators are matched, not stripped: stripping turns 2024-1-15 into 2024115, which a
+    date parser happily reads as 2024-11-05."""
+    s = (v or "").strip()
+    m = (re.fullmatch(r"([0-9]{4})([0-9]{2})([0-9]{2})", s)
+         or re.fullmatch(r"([0-9]{4})[-./ ]([0-9]{1,2})[-./ ]([0-9]{1,2})", s))
     try:
-        return _dt.datetime.strptime(s, "%Y%m%d").strftime("%Y%m%d"), ""
+        if m:
+            d = _dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            return f"{d.year:04d}{d.month:02d}{d.day:02d}", ""
     except ValueError:
-        return None, f"{name} must be a date like 2024-01-01 or 20240101."
+        pass
+    return None, f"{name} must be a date like 2024-01-01 or 20240101."
 
 
 def _fmt_study(i: int, r: dict) -> str:
@@ -551,8 +604,8 @@ def search_policy_research(keyword: str = "", start_date: str = "", end_date: st
     if not 1 <= int(limit) <= 200:
         return "limit must be between 1 and 200."
     code = (agency_code or "").strip()
-    if code and not re.fullmatch(r"\d{7}", code):
-        return "agency_code must be a 7-digit code such as 1320000."
+    if code and not re.fullmatch(r"[0-9A-Z]{7}", code):
+        return "agency_code must be a 7-character code such as 1320000."
     base = {"start_date": s, "end_date": e, "numOfRows": PRISM_ROWS}
     if code:
         base["organ_id"] = code
@@ -569,14 +622,21 @@ def search_policy_research(keyword: str = "", start_date: str = "", end_date: st
             part = []
         if not isinstance(part, list) or any(not isinstance(x, dict) for x in part):
             raise _no_verdict("PRISM", f"page {p}: 'research' is not a list of records")
-        if not part and p <= pages and total > 0:
-            raise _no_verdict("PRISM", f"page {p} of {pages} came back empty though {total:,} records were counted")
+        # Every page but the last must be full: a shorter page means the service capped the page
+        # size or dropped records, and the missing ones would read as "no match".
+        expected = min(PRISM_ROWS, total - (p - 1) * PRISM_ROWS)
+        if len(part) != expected:
+            raise _no_verdict("PRISM", f"page {p} of {pages} held {len(part)} records, expected {expected} "
+                              f"({total:,} counted)")
+        if part and not any(x.get("research_id") and x.get("research_name") for x in part):
+            raise _no_verdict("PRISM", f"page {p}: records lack research_id/research_name; the format may have changed")
         for x in part:
             rid = x.get("research_id")
-            if rid in seen:
-                dup += 1
-                continue
-            seen.add(rid)
+            if isinstance(rid, (str, int)) and rid != "":
+                if rid in seen:
+                    dup += 1
+                    continue
+                seen.add(rid)
             rows.append(x)
     terms = _terms(keyword)
     if terms:
@@ -603,7 +663,11 @@ def search_policy_research(keyword: str = "", start_date: str = "", end_date: st
     return "\n".join([head, *notes, *body, PRISM_SOURCE])
 
 
-_RID_RE = re.compile(r"\d{7}-\d{9}")
+_RID_RE = re.compile(r"[0-9A-Z]{7}-[0-9]{9}")
+
+
+def _cut(text: str, n: int = 1500) -> str:
+    return text if len(text) <= n else f"{text[:n]} ... [cut; {len(text):,} characters in full]"
 
 
 @mcp.tool(annotations=_READONLY)
@@ -622,6 +686,8 @@ def policy_research_detail(research_id: str) -> str:
         if j.get("message"):
             return f"No study with id {rid} ({_clip(j.get('message'), 80)}).\n{PRISM_SOURCE}"
         raise _no_verdict("PRISM", "the detail answer has neither a study nor a 'not found' message")
+    if isinstance(con, list):  # joint contractors may arrive as a list
+        con = next((c for c in con if isinstance(c, dict)), {})
     con = con if isinstance(con, dict) else {}
     rep = rep if isinstance(rep, dict) else {}
     kogl = kogl if isinstance(kogl, dict) else {}
@@ -637,21 +703,24 @@ def policy_research_detail(research_id: str) -> str:
                  f" | contract date {_one_line(con.get('contract_date'))}"
                  f" | cost {_one_line(con.get('contract_cost'))}")
     if res.get("research_outline"):
-        L.append("outline: " + _one_line(res.get("research_outline"))[:1500])
+        L.append("outline: " + _cut(_one_line(res.get("research_outline"))))
     if rep:
         L.append(f"report: {_one_line(rep.get('title'))} (issued {_one_line(rep.get('issuedYear'))})")
         if rep.get("summary"):
-            L.append("summary: " + _one_line(rep.get("summary"))[:1500])
+            L.append("summary: " + _cut(_one_line(rep.get("summary"))))
         if rep.get("keyword"):
             L.append("keywords: " + _one_line(rep.get("keyword")))
         if rep.get("tableContents"):
             toc = re.sub(r"\s*\r?\n\s*/?", " / ", str(rep.get("tableContents"))).strip(" /")
-            L.append("contents: " + _one_line(toc)[:1500])
-        files = rep.get("url") if isinstance(rep.get("url"), list) else []
+            L.append("contents: " + _cut(_one_line(toc)))
+        files = rep.get("url")
+        files = [files] if isinstance(files, dict) else files if isinstance(files, list) else []
+        files = [f for f in files if isinstance(f, dict)]
         for f in files[:10]:
-            if isinstance(f, dict):
-                L.append(f"file: {_one_line(f.get('file_type'))} | {_one_line(f.get('file_name'))} | "
-                         f"{_one_line(f.get('file_url'))}")
+            L.append(f"file: {_one_line(f.get('file_type'))} | {_one_line(f.get('file_name'))} | "
+                     f"{_one_line(f.get('file_url'))}")
+        if len(files) > 10:
+            L.append(f"... {len(files) - 10} more file(s) not shown")
     if kogl.get("kogl_content") or kogl.get("kogl_open_yn"):
         L.append("reuse licence: " + _one_line(kogl.get("kogl_content") or kogl.get("kogl_open_yn")))
     L.append(PRISM_SOURCE)
@@ -668,7 +737,7 @@ def source_status() -> str:
     if problem:
         L.append("  DATA_GO_KR_KEY: " + problem)
     try:
-        remote = kci_remote_snapshots()
+        remote = kci_remote_snapshots(refresh=True)
         L.append(f"  KCI snapshots listed: publication years {', '.join(str(s['pub_year']) for s in remote)}")
     except NoVerdict as e:
         remote = []
@@ -686,7 +755,9 @@ def source_status() -> str:
             today = _dt.date.today()
             j = _prism(PRISM_LIST, {"start_date": f"{today.year - 1}0101", "end_date": f"{today.year - 1}1231",
                                     "numOfRows": 1, "pageNo": 1})
-            L.append(f"  PRISM service: reachable, {_int(j.get('totalCount'))} studies dated {today.year - 1}")
+            n = _int(j.get("totalCount"))
+            L.append(f"  PRISM service: reachable, {n:,} studies dated {today.year - 1}" if n is not None
+                     else "  PRISM service: ERROR the answer has no valid totalCount")
         except NoVerdict as e:
             L.append(f"  PRISM service: ERROR {e}")
     return "\n".join(L)
@@ -705,6 +776,9 @@ def main(argv: Optional[list] = None) -> None:
     d.add_argument("years", nargs="+", help="publication years, or 'all'")
     sub.add_parser("status", help="check the services and the cache")
     a = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):  # Korean text on a non-UTF-8 Windows console
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     if a.cmd is None:
         mcp.run()
         return
